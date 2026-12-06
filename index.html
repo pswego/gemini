@@ -183,6 +183,9 @@ button:disabled{cursor:default}
 .attach-grid img{max-width:230px;max-height:230px;border-radius:14px;border:1px solid var(--border);display:block}
 .filechip{display:inline-flex;align-items:center;gap:8px;background:var(--bg-app);border:1px solid var(--border);
   border-radius:12px;padding:8px 12px;font-size:13px;line-height:18px}
+.upd-bar{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:300;border:0;cursor:pointer;
+  background:var(--action-primary);color:var(--action-on-primary);border-radius:999px;padding:9px 16px;font:inherit;font-size:13px;
+  box-shadow:0 4px 16px rgba(0,0,0,.18)}
 .filechip.broken{color:var(--danger);border-style:dashed}
 .filechip svg{color:var(--text-muted)}
 .gen-img{max-width:100%;border-radius:14px;border:1px solid var(--border);margin:0 0 6px;display:block}
@@ -491,6 +494,7 @@ const DEFAULT_MODELS = [
   "gemini-3.1-flash-image"
 ];
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
+const APP_VERSION="2026-12-06c";   // 배포할 때마다 바꿈 → 열려 있는 옛 페이지에 새로고침 안내
 const LABELS = {
   "gemini-3.6-flash":"3.6 Flash · 기본",
   "gemini-4-carbon":"4 Carbon · 최고 성능 (Pro급)",
@@ -927,13 +931,14 @@ async function renameConvo(c){
 }
 
 /* ---------- attachments ---------- */
-function fileToBase64(file){
-  return new Promise((res,rej)=>{
-    const r=new FileReader();
-    r.onload=()=>res(r.result.split(",")[1]);
-    r.onerror=()=>rej(r.error);
-    r.readAsDataURL(file);
-  });
+// data URL을 쪼개는 대신 바이트를 직접 읽음 (일부 브라우저·클라우드 파일에서 data URL이 비어 오는 문제 회피)
+async function fileToBase64(file){
+  const buf=new Uint8Array(await file.arrayBuffer());
+  if(!buf.length)return "";
+  if(file.size&&buf.length!==file.size)throw Object.assign(new Error("short read"),{name:"NotReadableError"});
+  let bin="";
+  for(let i=0;i<buf.length;i+=0x8000)bin+=String.fromCharCode.apply(null,buf.subarray(i,i+0x8000));
+  return btoa(bin);
 }
 // 브라우저/OS에 따라 f.type이 비어 있거나 octet-stream으로 오는 경우가 있어 확장자로 보정
 const EXT_MIME={pdf:"application/pdf",png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",webp:"image/webp",
@@ -952,7 +957,7 @@ async function addFiles(files){
     if(!f.size){toast(f.name+": 빈 파일(0바이트)이에요. 클라우드 파일이면 기기에 먼저 내려받은 뒤 첨부하세요",true);continue}
     try{
       const data=await fileToBase64(f);
-      if(!data){toast(f.name+": 파일 내용을 읽지 못했어요",true);continue}
+      if(!data){toast(f.name+": 파일 내용을 읽지 못했어요. 기기에 내려받은 파일인지 확인하세요",true);continue}
       if(mime==="application/pdf"&&!atob(data.slice(0,1368)).includes("%PDF")){
         // 확장자만 .pdf인 다른 파일(웹페이지 저장본, 텍스트 로그 등)
         if(b64ToText(data)!=null){mime="text/plain";toast(f.name+": 실제로는 PDF가 아니라 텍스트 파일이라 글자로 보낼게요")}
@@ -1597,6 +1602,20 @@ async function logout(){
   }catch(e){console.error(e)}
   location.reload();
 }
+/* GitHub Pages는 페이지를 10분간 캐시함 → 옛 버전이 열려 있으면 알려줌 */
+async function checkUpdate(){
+  try{
+    const t=await (await fetch(location.pathname+"?v="+Date.now(),{cache:"no-store"})).text();
+    const m=/const APP_VERSION="([^"]+)"/.exec(t);
+    if(m&&m[1]!==APP_VERSION&&!$("updBar")){
+      const b=el("button","upd-bar");b.id="updBar";b.textContent="새 버전이 나왔어요 · 눌러서 새로고침";
+      b.onclick=()=>location.reload();document.body.appendChild(b);
+    }
+  }catch{}
+}
+checkUpdate();setInterval(checkUpdate,10*60*1000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)checkUpdate()});
+
 async function onSignedIn(u){
   user=u;
   gate("checking","계정 데이터 불러오는 중…");
