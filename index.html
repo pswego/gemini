@@ -494,7 +494,7 @@ const DEFAULT_MODELS = [
   "gemini-3.1-flash-image"
 ];
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
-const APP_VERSION="2026-12-06c";   // 배포할 때마다 바꿈 → 열려 있는 옛 페이지에 새로고침 안내
+const APP_VERSION="2026-12-06d";   // 배포할 때마다 바꿈 → 열려 있는 옛 페이지에 새로고침 안내
 const LABELS = {
   "gemini-3.6-flash":"3.6 Flash · 기본",
   "gemini-4-carbon":"4 Carbon · 최고 성능 (Pro급)",
@@ -1067,7 +1067,11 @@ async function buildContents(c){
       if(p.text!=null)parts.push({text:p.text});
       else if(p.inlineData)parts.push(...await attachmentToApiParts(p));
     }
-    if(parts.length)contents.push({role:msg.role,parts});
+    if(msg.role==="model"&&parts.length===1&&parts[0].text==="(빈 응답)")continue; // 예전에 저장된 빈 답변은 맥락에서 제외
+    if(!parts.length)continue;
+    const prev=contents[contents.length-1];
+    if(prev&&prev.role===msg.role)prev.parts.push(...parts);   // 같은 역할이 연달아 오면 합침
+    else contents.push({role:msg.role,parts});
   }
   return contents;
 }
@@ -1078,23 +1082,44 @@ async function callStream(model,contents,onDelta,signal){
   const resp=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),signal});
   if(!resp.ok){throw new Error(await readErr(resp))}
   const reader=resp.body.getReader();const dec=new TextDecoder();let buf="";
+  const info={finish:"",block:""};
+  const handle=line=>{
+    line=line.trim();
+    if(!line.startsWith("data:"))return;
+    const json=line.slice(5).trim();
+    if(!json||json==="[DONE]")return;
+    let obj;try{obj=JSON.parse(json)}catch{return}
+    if(obj.error)throw new Error(obj.error.message||"스트림 오류");
+    readMeta(obj,info);
+    for(const p of obj?.candidates?.[0]?.content?.parts||[]){
+      if(p.thought)continue;                       // 생각 과정은 답변에 넣지 않음
+      if(p.text)onDelta({text:p.text});else if(p.inlineData)onDelta({inlineData:p.inlineData});
+    }
+  };
   while(true){
     const {done,value}=await reader.read();
     if(done)break;
     buf+=dec.decode(value,{stream:true});
     let idx;
-    while((idx=buf.indexOf("\n"))>=0){
-      const line=buf.slice(0,idx).trim();buf=buf.slice(idx+1);
-      if(!line.startsWith("data:"))continue;
-      const json=line.slice(5).trim();
-      if(!json)continue;
-      try{
-        const obj=JSON.parse(json);
-        const parts=obj?.candidates?.[0]?.content?.parts||[];
-        for(const p of parts){if(p.text)onDelta({text:p.text});else if(p.inlineData)onDelta({inlineData:p.inlineData})}
-      }catch{}
-    }
+    while((idx=buf.indexOf("\n"))>=0){const line=buf.slice(0,idx);buf=buf.slice(idx+1);handle(line)}
   }
+  buf+=dec.decode();if(buf.trim())handle(buf);   // 줄바꿈 없이 끝난 마지막 조각
+  return info;
+}
+function readMeta(obj,info){
+  const c=obj?.candidates?.[0];
+  if(c&&c.finishReason)info.finish=c.finishReason;
+  if(obj?.promptFeedback?.blockReason)info.block=obj.promptFeedback.blockReason;
+}
+// 답이 비었을 때 사용자에게 보여줄 이유. 일시적인 빈 응답이면 null(→ 자동 재시도)
+function emptyReason(info){
+  if(info.block)return `질문이 차단됐어요 (${info.block}). 내용이나 첨부를 바꿔서 다시 시도해 보세요.`;
+  const f=info.finish;
+  if(/SAFETY|PROHIBITED|BLOCKLIST|SPII|IMAGE_SAFETY/.test(f))return `안전 필터에 걸려 답변이 차단됐어요 (${f}).`;
+  if(f==="RECITATION")return "저작권 보호 문구와 겹쳐 답변이 차단됐어요 (RECITATION). 표현을 바꿔 다시 시도해 보세요.";
+  if(f==="MAX_TOKENS")return "출력 한도에 걸려 답변이 비었어요 (MAX_TOKENS).";
+  if(f==="LANGUAGE")return "지원하지 않는 언어라 답변하지 못했어요 (LANGUAGE).";
+  return null;
 }
 async function callImage(model,contents,signal){
   const body={contents,generationConfig:{responseModalities:["TEXT","IMAGE"]}};
@@ -1103,7 +1128,8 @@ async function callImage(model,contents,signal){
   const resp=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),signal});
   if(!resp.ok){throw new Error(await readErr(resp))}
   const obj=await resp.json();
-  return obj?.candidates?.[0]?.content?.parts||[];
+  const info={finish:"",block:""};readMeta(obj,info);
+  return {parts:(obj?.candidates?.[0]?.content?.parts||[]).filter(p=>!p.thought),info};
 }
 async function readErr(resp){
   let msg="HTTP "+resp.status;
@@ -1347,24 +1373,29 @@ async function generate(c){
 
   try{
     const contents=await buildContents(c);
-    let storeParts=[];
-    if(isImageModel(model)){
-      const parts=await callImage(model,contents,controller.signal);
-      thinking.remove();content.classList.remove("cursor");content.remove();
-      partsToHTML(parts,b);
-      parts.forEach(p=>{if(p.text)storeParts.push({text:p.text});else if(p.inlineData)storeParts.push({inlineData:{mimeType:p.inlineData.mimeType,data:p.inlineData.data}})});
-    }else{
-      thinking.remove();
-      await callStream(model,contents,d=>{
-        if(d.text){acc+=d.text;flush();scrollBottom()}
-        else if(d.inlineData){media.push({inlineData:{mimeType:d.inlineData.mimeType,data:d.inlineData.data}})}
-      },controller.signal);
-      content.classList.remove("cursor");
-      if(acc){flush();storeParts.push({text:acc})}
-      storeParts.push(...media);
-      if(!acc&&!media.length)content.textContent="(빈 응답)";
+    let storeParts=[],info={};
+    for(let attempt=0;attempt<2;attempt++){   // 이유 없이 빈 응답이면 한 번 더 시도
+      if(isImageModel(model)){
+        const r=await callImage(model,contents,controller.signal);info=r.info;
+        r.parts.forEach(p=>{if(p.text)storeParts.push({text:p.text});else if(p.inlineData)storeParts.push({inlineData:{mimeType:p.inlineData.mimeType,data:p.inlineData.data}})});
+        if(storeParts.length){thinking.remove();content.classList.remove("cursor");content.remove();partsToHTML(r.parts,b)}
+      }else{
+        thinking.remove();
+        info=await callStream(model,contents,d=>{
+          if(d.text){acc+=d.text;flush();scrollBottom()}
+          else if(d.inlineData){media.push({inlineData:{mimeType:d.inlineData.mimeType,data:d.inlineData.data}})}
+        },controller.signal);
+        if(acc){flush();storeParts.push({text:acc})}
+        storeParts.push(...media);
+      }
+      if(storeParts.length||emptyReason(info))break;
+      console.warn("빈 응답, 다시 시도",info);
     }
-    if(!storeParts.length)storeParts=[{text:"(빈 응답)"}];
+    thinking.remove();content.classList.remove("cursor");
+    if(!storeParts.length){
+      const why=emptyReason(info)||`모델이 빈 답변을 보냈어요${info.finish?` (${info.finish})`:""}. 다시 시도하거나 다른 모델을 골라 보세요.`;
+      throw Object.assign(new Error(why),{empty:true});
+    }
     c.messages.push({role:"model",parts:storeParts,createdAt:Date.now()});
     persistMsg(c,c.messages.length-1);saved=true;
   }catch(err){
@@ -1375,8 +1406,9 @@ async function generate(c){
         persistMsg(c,c.messages.length-1);saved=true;
       }else{content.remove();m.remove()}
     }else{
-      content.innerHTML='<div class="err-msg">오류: '+escapeHtml(err.message)+'</div>';
-      toast("요청 실패: "+err.message,true);
+      if(!content.isConnected)b.appendChild(content);
+      content.innerHTML='<div class="err-msg">'+(err.empty?"":"오류: ")+escapeHtml(err.message)+'</div>';
+      if(!err.empty)toast("요청 실패: "+err.message,true);
     }
   }finally{
     streaming=false;controller=null;setSendMode(false);
