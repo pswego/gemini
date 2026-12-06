@@ -916,16 +916,74 @@ function fileToBase64(file){
     r.readAsDataURL(file);
   });
 }
+// 브라우저/OS에 따라 f.type이 비어 있거나 octet-stream으로 오는 경우가 있어 확장자로 보정
+const EXT_MIME={pdf:"application/pdf",png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",webp:"image/webp",
+  heic:"image/heic",heif:"image/heif",txt:"text/plain",md:"text/markdown",csv:"text/csv",json:"application/json",
+  html:"text/html",css:"text/css",js:"text/javascript",xml:"text/xml"};
+function guessMime(f){
+  const ext=(f.name.includes(".")?f.name.split(".").pop():"").toLowerCase();
+  if(ext==="pdf")return "application/pdf";
+  if(f.type&&f.type!=="application/octet-stream")return f.type;
+  return EXT_MIME[ext]||"text/plain";
+}
 async function addFiles(files){
   for(const f of files){
     if(f.size>18*1024*1024){toast(f.name+": 18MB 초과, 건너뜀",true);continue}
-    const mime=f.type||"text/plain";
+    const mime=guessMime(f);
     try{
       const data=await fileToBase64(f);
       pending.push({mimeType:mime,data,name:f.name,kind:mime.startsWith("image/")?"img":"file"});
+      if(mime==="application/pdf")pdfText(data).then(r=>{   // 보내기 전에 미리 읽어 둠
+        if(r.locked)toast(f.name+": 암호가 걸린 PDF는 읽을 수 없어요",true);
+        else if(!r.text&&!r.error)toast(f.name+": 글자가 없는 PDF(스캔본)라 이미지로만 읽어요");
+      });
     }catch{toast(f.name+" 읽기 실패",true)}
   }
   renderPending();updateSend();
+}
+
+/* PDF 텍스트 추출 (pdf.js, 필요할 때만 로드) */
+const PDFJS="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/"; // cmaps(한글 등 CJK 글꼴용)까지 있는 곳
+const PDF_TEXT_MAX=200000, PDF_PAGE_MAX=500;
+let pdfjsP=null;
+function loadPdfJs(){
+  if(!pdfjsP)pdfjsP=new Promise((res,rej)=>{
+    const s=document.createElement("script");s.src=PDFJS+"build/pdf.min.js";
+    s.onload=()=>{const L=window.pdfjsLib;L.GlobalWorkerOptions.workerSrc=PDFJS+"build/pdf.worker.min.js";res(L)};
+    s.onerror=()=>{pdfjsP=null;s.remove();rej(new Error("pdf.js를 불러오지 못했어요"))};
+    document.head.appendChild(s);
+  });
+  return pdfjsP;
+}
+function b64ToBytes(b64){const bin=atob(b64);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u}
+function b64ToText(b64){
+  const bytes=b64ToBytes(b64);
+  try{return new TextDecoder("utf-8",{fatal:true}).decode(bytes)}catch{}
+  try{const t=new TextDecoder("euc-kr",{fatal:true}).decode(bytes);return t}catch{} // 한글 엑셀에서 저장한 CSV 등
+  return null;
+}
+const pdfTextCache=new Map();
+function pdfText(b64){
+  if(pdfTextCache.has(b64))return pdfTextCache.get(b64);
+  const p=(async()=>{
+    const L=await loadPdfJs();
+    const pdf=await L.getDocument({data:b64ToBytes(b64),isEvalSupported:false,cMapUrl:PDFJS+"cmaps/",cMapPacked:true,standardFontDataUrl:PDFJS+"standard_fonts/"}).promise;
+    let out="";const pages=pdf.numPages;
+    for(let i=1;i<=Math.min(pages,PDF_PAGE_MAX)&&out.length<PDF_TEXT_MAX;i++){
+      const tc=await (await pdf.getPage(i)).getTextContent();
+      const t=tc.items.map(it=>(it.str||"")+(it.hasEOL?"\n":"")).join("").replace(/[ \t]+\n/g,"\n").replace(/\n{3,}/g,"\n\n").trim();
+      if(t)out+=`\n\n--- ${i}쪽 ---\n`+t;
+    }
+    pdf.destroy();
+    out=out.trim();
+    return {pages,text:out.slice(0,PDF_TEXT_MAX),truncated:out.length>PDF_TEXT_MAX||pages>PDF_PAGE_MAX};
+  })().catch(e=>{
+    console.warn("PDF 텍스트 추출 실패",e);
+    if(e&&e.name!=="PasswordException")pdfTextCache.delete(b64); // 네트워크 문제 등은 다음에 다시 시도
+    return {pages:0,text:"",error:e,locked:!!(e&&e.name==="PasswordException")};
+  });
+  pdfTextCache.set(b64,p);
+  return p;
 }
 function renderPending(){
   const box=$("pending");
@@ -942,14 +1000,35 @@ function renderPending(){
 }
 
 /* ---------- API call ---------- */
-function buildContents(c){
+/* 첨부 하나를 API가 확실히 이해하는 파트들로 변환
+   - 이미지/오디오/영상: 그대로 inlineData
+   - PDF: 파일명 표시 + PDF 원본 + pdf.js로 뽑은 텍스트 (모델이 인라인 PDF를 놓치는 경우 대비)
+   - 텍스트·코드 파일: 디코딩해서 텍스트로 (Gemini가 거부하는 MIME 타입 회피) */
+async function attachmentToApiParts(p){
+  const d=p.inlineData, name=p._name||"";
+  let mime=(d.mimeType||"").toLowerCase(), data=d.data;
+  if(!data&&d.blobId){try{data=d.data=await getBlob(d.blobId)}catch(e){console.error(e)}}
+  if(!data)throw new Error(`첨부 파일${name?` "${name}"`:""}을 불러오지 못했어요. 새로고침한 뒤 다시 시도해 주세요.`);
+  if(/^(image|audio|video)\//.test(mime))return [{inlineData:{mimeType:mime,data}}];
+  const label=`[첨부 파일${name?": "+name:""}]`;
+  if(mime==="application/pdf"||/\.pdf$/i.test(name)){
+    const out=[{text:label},{inlineData:{mimeType:"application/pdf",data}}];
+    const r=await pdfText(data);
+    if(r.text)out.push({text:`<pdf_text file="${name||"document.pdf"}" pages="${r.pages}"${r.truncated?' truncated="true"':""}>\n${r.text}\n</pdf_text>`});
+    return out;
+  }
+  const txt=b64ToText(data);
+  if(txt!=null)return [{text:`${label}\n<file name="${name}">\n${txt}\n</file>`}];
+  return [{text:label+" (지원하지 않는 파일 형식이라 내용은 전달되지 않음)"}];
+}
+async function buildContents(c){
   const contents=[];
   for(const msg of c.messages){
-    const parts=msg.parts.map(p=>{
-      if(p.text!=null)return {text:p.text};
-      if(p.inlineData&&p.inlineData.data)return {inlineData:{mimeType:p.inlineData.mimeType,data:p.inlineData.data}};
-      return null;
-    }).filter(Boolean);
+    const parts=[];
+    for(const p of msg.parts){
+      if(p.text!=null)parts.push({text:p.text});
+      else if(p.inlineData)parts.push(...await attachmentToApiParts(p));
+    }
     if(parts.length)contents.push({role:msg.role,parts});
   }
   return contents;
@@ -1229,7 +1308,7 @@ async function generate(c){
   const flush=()=>{content.innerHTML=renderMarkdown(acc);enhanceCode(content);};
 
   try{
-    const contents=buildContents(c);
+    const contents=await buildContents(c);
     let storeParts=[];
     if(isImageModel(model)){
       const parts=await callImage(model,contents,controller.signal);
