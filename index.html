@@ -183,6 +183,7 @@ button:disabled{cursor:default}
 .attach-grid img{max-width:230px;max-height:230px;border-radius:14px;border:1px solid var(--border);display:block}
 .filechip{display:inline-flex;align-items:center;gap:8px;background:var(--bg-app);border:1px solid var(--border);
   border-radius:12px;padding:8px 12px;font-size:13px;line-height:18px}
+.filechip.broken{color:var(--danger);border-style:dashed}
 .filechip svg{color:var(--text-muted)}
 .gen-img{max-width:100%;border-radius:14px;border:1px solid var(--border);margin:0 0 6px;display:block}
 .img-dl{margin:0 0 14px;font-size:13px}
@@ -477,7 +478,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
-  doc, collection, getDoc, getDocs, setDoc, updateDoc, deleteDoc, writeBatch,
+  doc, collection, getDoc, getDocs, getDocsFromServer, setDoc, updateDoc, deleteDoc, writeBatch,
   query, orderBy, onSnapshot, terminate, clearIndexedDbPersistence
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
@@ -649,10 +650,27 @@ async function putBlob(mimeType,data,convoId){
 }
 async function getBlob(id){
   if(blobCache.has(id))return blobCache.get(id);
-  const snap=await getDocs(chunkCol(id));
-  const data=snap.docs.sort((a,b)=>+a.id - +b.id).map(d=>d.data().d||"").join("");
-  blobCache.set(id,data);
-  return data;
+  let last;
+  for(let attempt=0;attempt<3;attempt++){
+    try{
+      const meta=await getDoc(blobRef(id));
+      if(!meta.exists()){const e=new Error("저장된 파일이 삭제됐어요");e.gone=true;throw e}
+      const n=meta.data().n||1;
+      let snap;
+      try{snap=await getDocsFromServer(chunkCol(id))}catch(e){snap=await getDocs(chunkCol(id))} // 서버 우선, 안 되면 캐시
+      const docs=snap.docs.sort((a,b)=>+a.id - +b.id);
+      if(docs.length<n)throw new Error(`파일 조각을 ${docs.length}/${n}개만 받았어요`);
+      const data=docs.map(d=>d.data().d||"").join("");
+      if(!data)throw new Error("빈 파일이에요");
+      blobCache.set(id,data);   // 완전한 데이터만 캐시
+      return data;
+    }catch(e){
+      last=e;console.warn("getBlob",id,attempt,e);
+      if(e.gone||e.code==="permission-denied")break;
+      await new Promise(r=>setTimeout(r,700*(attempt+1)));
+    }
+  }
+  throw last;
 }
 
 /* ---------- (de)serialize messages ---------- */
@@ -775,6 +793,7 @@ function attachmentsHTML(parts){
   files.forEach(p=>{const c=el("div","filechip");
     c.innerHTML='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>';
     c.appendChild(document.createTextNode(p._name||p.inlineData.mimeType));
+    if(!p.inlineData.data){c.classList.add("broken");c.title="파일 내용을 불러오지 못했어요. 다시 첨부해 주세요";c.appendChild(document.createTextNode(" · 불러오지 못함"))}
     g.appendChild(c)});
   return g;
 }
@@ -929,15 +948,22 @@ function guessMime(f){
 async function addFiles(files){
   for(const f of files){
     if(f.size>18*1024*1024){toast(f.name+": 18MB 초과, 건너뜀",true);continue}
-    const mime=guessMime(f);
+    let mime=guessMime(f);
+    if(!f.size){toast(f.name+": 빈 파일(0바이트)이에요. 클라우드 파일이면 기기에 먼저 내려받은 뒤 첨부하세요",true);continue}
     try{
       const data=await fileToBase64(f);
+      if(!data){toast(f.name+": 파일 내용을 읽지 못했어요",true);continue}
+      if(mime==="application/pdf"&&!atob(data.slice(0,1368)).includes("%PDF")){
+        // 확장자만 .pdf인 다른 파일(웹페이지 저장본, 텍스트 로그 등)
+        if(b64ToText(data)!=null){mime="text/plain";toast(f.name+": 실제로는 PDF가 아니라 텍스트 파일이라 글자로 보낼게요")}
+        else{toast(f.name+": 손상됐거나 PDF가 아닌 파일이에요",true);continue}
+      }
       pending.push({mimeType:mime,data,name:f.name,kind:mime.startsWith("image/")?"img":"file"});
       if(mime==="application/pdf")pdfText(data).then(r=>{   // 보내기 전에 미리 읽어 둠
         if(r.locked)toast(f.name+": 암호가 걸린 PDF는 읽을 수 없어요",true);
         else if(!r.text&&!r.error)toast(f.name+": 글자가 없는 PDF(스캔본)라 이미지로만 읽어요");
       });
-    }catch{toast(f.name+" 읽기 실패",true)}
+    }catch(e){toast(f.name+": 읽기 실패"+(e&&e.name==="NotReadableError"?" — 클라우드 파일이면 기기에 먼저 내려받으세요":""),true)}
   }
   renderPending();updateSend();
 }
@@ -1007,11 +1033,18 @@ function renderPending(){
 async function attachmentToApiParts(p){
   const d=p.inlineData, name=p._name||"";
   let mime=(d.mimeType||"").toLowerCase(), data=d.data;
-  if(!data&&d.blobId){try{data=d.data=await getBlob(d.blobId)}catch(e){console.error(e)}}
-  if(!data)throw new Error(`첨부 파일${name?` "${name}"`:""}을 불러오지 못했어요. 새로고침한 뒤 다시 시도해 주세요.`);
-  if(/^(image|audio|video)\//.test(mime))return [{inlineData:{mimeType:mime,data}}];
+  let why="";
+  if(!data&&d.blobId){try{data=d.data=await getBlob(d.blobId)}catch(e){why=e.message||String(e)}}
   const label=`[첨부 파일${name?": "+name:""}]`;
-  if(mime==="application/pdf"||/\.pdf$/i.test(name)){
+  if(!data){
+    // 대화 전체를 막지 않고, 빠진 사실을 모델과 사용자에게 알림
+    if(!why)why=d.blobId?"내용이 비어 있어요":"저장된 내용이 없어요";
+    toast(`${name?`"${name}" 파일`:"첨부 파일"}을 불러오지 못해 빼고 보냈어요 (${why}). 다시 첨부해 주세요`,true);
+    return [{text:label+" (불러오기 실패로 파일 내용이 전달되지 않음 — 다시 첨부해 달라고 안내할 것)"}];
+  }
+  if(/^(image|audio|video)\//.test(mime))return [{inlineData:{mimeType:mime,data}}];
+  const isPdf=atob(data.slice(0,1368)).includes("%PDF");   // 파일 내용으로 판단 (예전에 text/plain으로 저장된 PDF도 포함)
+  if(isPdf){
     const out=[{text:label},{inlineData:{mimeType:"application/pdf",data}}];
     const r=await pdfText(data);
     if(r.text)out.push({text:`<pdf_text file="${name||"document.pdf"}" pages="${r.pages}"${r.truncated?' truncated="true"':""}>\n${r.text}\n</pdf_text>`});
